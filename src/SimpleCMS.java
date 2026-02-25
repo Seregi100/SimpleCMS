@@ -2,20 +2,21 @@ import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 
-import java.io.IOException;
-import java.io.OutputStream;
-import java.io.PrintWriter;
-import java.io.StringWriter;
+import java.io.*;
 import java.net.InetSocketAddress;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Scanner;
 import java.util.concurrent.Executors;
 
 /**
- * Простейшая CMS с встроенным HTTP-сервером для просмотра сайта в браузере.
- * Все данные хранятся в памяти. Сервер запускается автоматически при старте программы.
- * Меню: добавление, удаление, редактирование страниц и выход.
+ * Простейшая CMS с поддержкой загрузки изображений.
+ * Страницы хранятся в памяти, изображения сохраняются в папку uploads/.
+ * Сервер раздаёт и страницы (динамически генерируемый HTML), и статические файлы из uploads/.
  */
 public class SimpleCMS {
 
@@ -27,20 +28,19 @@ public class SimpleCMS {
             this.title = title;
             this.content = content;
         }
-
-        @Override
-        public String toString() {
-            return "Заголовок: " + title + "\nСодержимое:\n" + content + "\n";
-        }
     }
 
     private static List<Page> pages = new ArrayList<>();
     private static Scanner scanner = new Scanner(System.in);
     private static HttpServer server;
     private static final int PORT = 8080;
+    private static final String UPLOAD_DIR = "uploads";
 
     public static void main(String[] args) {
-        // Запуск HTTP-сервера в фоновом потоке
+        // Создаём папку для загрузок, если её нет
+        createUploadDir();
+
+        // Запуск HTTP-сервера
         startServer();
 
         boolean exit = false;
@@ -58,6 +58,9 @@ public class SimpleCMS {
                     editPage();
                     break;
                 case "4":
+                    uploadImage();
+                    break;
+                case "5":
                     exit = true;
                     stopServer();
                     System.out.println("Выход из программы.");
@@ -69,13 +72,23 @@ public class SimpleCMS {
         scanner.close();
     }
 
-    /**
-     * Запускает HTTP-сервер на порту PORT.
-     */
+    /** Создаёт директорию для загружаемых изображений. */
+    private static void createUploadDir() {
+        File dir = new File(UPLOAD_DIR);
+        if (!dir.exists()) {
+            if (dir.mkdir()) {
+                System.out.println("Создана папка для загрузок: " + UPLOAD_DIR);
+            } else {
+                System.err.println("Не удалось создать папку для загрузок: " + UPLOAD_DIR);
+            }
+        }
+    }
+
     private static void startServer() {
         try {
             server = HttpServer.create(new InetSocketAddress(PORT), 0);
             server.createContext("/", new SiteHandler());
+            server.createContext("/uploads", new StaticFileHandler(UPLOAD_DIR));
             server.setExecutor(Executors.newCachedThreadPool());
             server.start();
             System.out.println("Сервер запущен. Откройте браузер и перейдите по адресу: http://localhost:" + PORT);
@@ -85,9 +98,6 @@ public class SimpleCMS {
         }
     }
 
-    /**
-     * Останавливает HTTP-сервер.
-     */
     private static void stopServer() {
         if (server != null) {
             server.stop(0);
@@ -95,9 +105,7 @@ public class SimpleCMS {
         }
     }
 
-    /**
-     * Обработчик HTTP-запросов.
-     */
+    /** Обработчик главной страницы: генерирует HTML со списком страниц. */
     static class SiteHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
@@ -109,9 +117,6 @@ public class SimpleCMS {
             }
         }
 
-        /**
-         * Формирует HTML-страницу со списком всех страниц.
-         */
         private String generateHtml() {
             StringWriter sw = new StringWriter();
             PrintWriter pw = new PrintWriter(sw);
@@ -122,6 +127,7 @@ public class SimpleCMS {
             pw.println("body { font-family: Arial, sans-serif; margin: 20px; }");
             pw.println(".page { border: 1px solid #ccc; padding: 10px; margin-bottom: 20px; border-radius: 5px; }");
             pw.println("h1 { color: #333; }");
+            pw.println("img { max-width: 100%; height: auto; }");
             pw.println("</style>");
             pw.println("</head>");
             pw.println("<body>");
@@ -130,12 +136,11 @@ public class SimpleCMS {
             if (pages.isEmpty()) {
                 pw.println("<p>Сайт пока пуст. Добавьте страницы через консольное меню.</p>");
             } else {
-                for (int i = 0; i < pages.size(); i++) {
-                    Page p = pages.get(i);
+                for (Page p : pages) {
                     pw.println("<div class='page'>");
                     pw.println("<h2>" + escapeHtml(p.title) + "</h2>");
-                    String contentWithBreaks = escapeHtml(p.content).replace("\n", "<br>");
-                    pw.println("<div>" + contentWithBreaks + "</div>");
+                    // Содержимое может содержать HTML-теги (например, <img>), поэтому не экранируем его полностью.
+                    pw.println("<div>" + p.content + "</div>");
                     pw.println("</div>");
                 }
             }
@@ -145,9 +150,6 @@ public class SimpleCMS {
             return sw.toString();
         }
 
-        /**
-         * Экранирует специальные HTML-символы.
-         */
         private String escapeHtml(String text) {
             if (text == null) return "";
             return text.replace("&", "&amp;")
@@ -157,21 +159,62 @@ public class SimpleCMS {
         }
     }
 
-    // ----- Методы управления контентом -----
+    /** Обработчик для статических файлов (изображений) из папки uploads. */
+    static class StaticFileHandler implements HttpHandler {
+        private final String basePath;
+
+        public StaticFileHandler(String basePath) {
+            this.basePath = basePath;
+        }
+
+        @Override
+        public void handle(HttpExchange exchange) throws IOException {
+            String requestedPath = exchange.getRequestURI().getPath();
+            // Убираем контекст "/uploads" из пути
+            String relativePath = requestedPath.substring("/uploads".length());
+            // Защита от directory traversal
+            Path filePath = Paths.get(basePath, relativePath).normalize();
+            if (!filePath.startsWith(Paths.get(basePath).normalize())) {
+                exchange.sendResponseHeaders(403, -1); // Forbidden
+                return;
+            }
+
+            File file = filePath.toFile();
+            if (file.exists() && !file.isDirectory()) {
+                String mime = Files.probeContentType(filePath);
+                if (mime == null) mime = "application/octet-stream";
+                exchange.getResponseHeaders().set("Content-Type", mime);
+                exchange.sendResponseHeaders(200, file.length());
+                try (OutputStream os = exchange.getResponseBody();
+                     FileInputStream fis = new FileInputStream(file)) {
+                    byte[] buffer = new byte[8192];
+                    int count;
+                    while ((count = fis.read(buffer)) != -1) {
+                        os.write(buffer, 0, count);
+                    }
+                }
+            } else {
+                exchange.sendResponseHeaders(404, -1);
+            }
+        }
+    }
+
+    // ---------- Методы управления контентом ----------
 
     private static void printMenu() {
         System.out.println("\n--- Простейшая CMS ---");
         System.out.println("1. Добавить страницу");
         System.out.println("2. Удалить страницу");
         System.out.println("3. Редактировать страницу");
-        System.out.println("4. Выход");
+        System.out.println("4. Загрузить изображение");
+        System.out.println("5. Выход");
         System.out.print("Выберите действие: ");
     }
 
     private static void addPage() {
         System.out.print("Введите заголовок страницы: ");
         String title = scanner.nextLine();
-        System.out.print("Введите содержимое страницы: ");
+        System.out.print("Введите содержимое страницы (можно использовать HTML-теги, например <img src='/uploads/...'>): ");
         String content = scanner.nextLine();
         pages.add(new Page(title, content));
         System.out.println("Страница \"" + title + "\" успешно добавлена.");
@@ -229,6 +272,51 @@ public class SimpleCMS {
             System.out.println("Страница обновлена.");
         } else {
             System.out.println("Страницы с таким номером не существует.");
+        }
+    }
+
+    private static void uploadImage() {
+        System.out.print("Введите путь к изображению на вашем компьютере: ");
+        String filePath = scanner.nextLine();
+        File sourceFile = new File(filePath);
+        if (!sourceFile.exists() || !sourceFile.isFile()) {
+            System.out.println("Файл не существует или это не файл.");
+            return;
+        }
+
+        // Проверяем, что это похоже на изображение (по расширению)
+        String name = sourceFile.getName();
+        String ext = "";
+        int dotIndex = name.lastIndexOf('.');
+        if (dotIndex > 0) {
+            ext = name.substring(dotIndex + 1).toLowerCase();
+        }
+        List<String> imageExts = List.of("jpg", "jpeg", "png", "gif", "bmp", "svg", "webp");
+        if (!imageExts.contains(ext)) {
+            System.out.print("Файл имеет расширение " + ext + ", которое может не быть изображением. Всё равно продолжить? (y/N): ");
+            String answer = scanner.nextLine();
+            if (!answer.equalsIgnoreCase("y")) {
+                System.out.println("Загрузка отменена.");
+                return;
+            }
+        }
+
+        // Копируем файл в папку uploads с тем же именем (если файл с таким именем уже существует, добавляем суффикс)
+        File destFile = new File(UPLOAD_DIR, name);
+        int counter = 1;
+        while (destFile.exists()) {
+            String baseName = name.substring(0, dotIndex > 0 ? dotIndex : name.length());
+            String newName = baseName + "_" + counter + (dotIndex > 0 ? "." + ext : "");
+            destFile = new File(UPLOAD_DIR, newName);
+            counter++;
+        }
+
+        try {
+            Files.copy(sourceFile.toPath(), destFile.toPath(), StandardCopyOption.COPY_ATTRIBUTES);
+            System.out.println("Изображение загружено. Доступно по адресу: http://localhost:" + PORT + "/uploads/" + destFile.getName());
+            System.out.println("Вы можете вставить его на страницу с помощью тега <img src='/uploads/" + destFile.getName() + "'>");
+        } catch (IOException e) {
+            System.out.println("Ошибка при копировании файла: " + e.getMessage());
         }
     }
 
